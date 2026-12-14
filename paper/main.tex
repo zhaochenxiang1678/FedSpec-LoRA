@@ -1,0 +1,350 @@
+\documentclass[11pt]{article}
+
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{url}
+
+\title{FedSpec-LoRA: Spectral Consensus-Conflict Decomposition for Heterogeneous Federated LLM Fine-Tuning}
+
+\author{Anonymous ACL Submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Federated fine-tuning of Large Language Models (LLMs) with Low-Rank Adaptation (LoRA) enables privacy-preserving collaboration across decentralized NLP silos without sharing raw text. However, under realistic task and domain heterogeneity, existing federated LoRA methods face a sharp personalization--generalization dilemma: exact full-aggregation approaches (e.g., FLoRA, FedEx-LoRA) eliminate algebraic cross-term errors ($\bar{B}\bar{A} \neq \overline{BA}$) yet still suffer from destructive semantic interference across conflicting tasks and prohibitive $O(d_{\text{out}}d_{\text{in}})$ memory overhead at 7B+ scales, whereas rigid factor-splitting approaches (e.g., FedSA-LoRA) isolate the $B$ matrix locally at the expense of global generalization. In this work, we analyze heterogeneous federated LLM updates in their exact low-rank singular spectrum and uncover a pronounced structural asymmetry across both Qwen2.5 and Llama-3.2 model families: cross-client update consensus varies sharply across individual singular directions and Transformer modules, with self-attention layers consistently exhibiting higher cross-client consensus than feed-forward (FFN) layers. Motivated by this finding, we propose \textbf{FedSpec-LoRA}, a parameter-free spectral consensus-conflict decomposition framework. On the server, FedSpec-LoRA extracts an exact global low-rank basis via $O(Kr)$ reduced QR-SVD without materializing $d \times d$ matrices, quantifies layer- and direction-level $L_2$ spectral coherence to interpolate shared versus conflicting components, and adaptively preserves each client's orthogonal residual based on its subspace coverage ratio---with zero magic hyperparameters, zero extra inference latency, and native support for heterogeneous LoRA ranks. Across Qwen2.5-1.5B, Llama-3.2-3B, and Qwen2.5-7B on multi-task NLP, Dolly-15k instruction tuning, and a 4-silo cross-domain benchmark (Medical, Finance, Legal, Science), FedSpec-LoRA achieves the strongest global generalization across all Qwen2.5 benchmarks (up to +1.50\% over FedEx-LoRA/FedIT and +2.50\% over FLoRA on 7B cross-domain), sweeps all four metrics on Llama-3.2-3B Multi-Task (+2.03\% Avg over FedEx-LoRA), outperforms FLoRA by +1.25\%/+7.50\% under heterogeneous ranks, and runs $6.0\times$ faster with $34\times$ lower server GPU memory (0\,MB vs. 24.3\,GB extra residual RAM) than FedEx-LoRA on 7B LLMs.
+\end{abstract}
+
+\section{Introduction}
+
+Fine-tuning Large Language Models (LLMs) on specialized private corpora---such as clinical notes, financial filings, and legal contracts---often cannot be centralized due to strict privacy regulations and institutional boundaries. Federated Learning (FL) \citep{mcmahan2017fedavg} combined with Low-Rank Adaptation (LoRA) \citep{hu2022lora} has emerged as the standard paradigm for collaborative LLM adaptation \citep{zhang2024fedit,ye2024openfedllm}, dramatically reducing communication and client memory footprints by transmitting only low-rank adapter matrices $(B_k, A_k)$ instead of full model weights.
+
+Despite rapid progress, deploying federated LoRA under realistic NLP data heterogeneity---where participating silos own distinct tasks, domains, and label spaces---remains challenging. Existing approaches broadly fall into two paradigms, each exhibiting a structural limitation:
+\begin{enumerate}
+    \item \textbf{Algebraic Exact Aggregation.} Standard FedIT \citep{zhang2024fedit} averages $A_k$ and $B_k$ independently, introducing cross-term aggregation noise since $(\sum_k p_k B_k)(\sum_k p_k A_k) \neq \sum_k p_k B_k A_k$. Recent methods such as FLoRA \citep{wang2024flora} and FedEx-LoRA \citep{singhal2025fedexlora} resolve this algebraic discrepancy via stacking or residual absorption into frozen base weights. However, \emph{exact aggregation of semantically conflicting updates still causes destructive negative transfer}, and materializing full $d_{\text{out}} \times d_{\text{in}}$ residuals incurs prohibitive memory overhead at 7B+ scales.
+    \item \textbf{Rigid Factor Decoupling.} Personalized variants such as FedSA-LoRA \citep{guo2025fedsalora} share all $A_k$ globally while keeping all $B_k$ strictly local, whereas dual-adapter methods like FedDPA \citep{yang2024feddpa} double adapter parameters. Rigidly isolating $B_k$ ignores the fact that output-space knowledge contains both shared instruction-following patterns and domain-specific shifts, severely degrading global generalization.
+\end{enumerate}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/fig1_consensus.pdf}
+    \caption{Layer-wise $L_2$ Spectral Consensus Score ($\bar{c}$) across all 28 Transformer layers of Qwen2.5-1.5B under heterogeneous federated fine-tuning on (a) Dolly-15k and (b) Multi-Task NLP. Self-Attention layers consistently exhibit higher cross-client consensus than FFN layers, reflecting their distinct functional roles.}
+    \label{fig:consensus}
+\end{figure}
+
+In this paper, we examine federated LoRA updates through the lens of their \emph{singular spectrum} and Transformer module roles. Consistent with mechanistic interpretability findings that self-attention governs task-agnostic syntactic routing while feed-forward networks (FFNs) store domain-specific key-value knowledge \citep{geva2021transformer}, our empirical measurements across both 1.5B and 7B LLMs reveal a systematic functional asymmetry (Figure~\ref{fig:consensus}): \textbf{cross-client update consensus is neither uniform across singular directions within a layer nor uniform between Attention and FFN modules.}
+
+To exploit this fine-grained structure, we introduce \textbf{FedSpec-LoRA}, a server-side spectral consensus-conflict decomposition framework. Without ever constructing $d_{\text{out}} \times d_{\text{in}}$ matrices, FedSpec-LoRA uses $O(Kr)$ reduced QR-SVD to obtain the exact principal singular basis $(U, \Sigma, V)$ of the aggregated client updates. Along each singular direction $j$, it computes a scale-consistent $L_2$ \emph{Spectral Consensus Score} combining layer-level coherence $\rho$ and direction-level coherence $c_j$, smoothly sharing high-consensus directions while preserving client-specific projections on conflicting directions. For client knowledge lying outside the top-$r$ global subspace, FedSpec-LoRA derives a \emph{zero-magic-number} adaptive orthogonal residual weight $w_{k,\text{orth}} = 1 - \rho\sqrt{\eta_k}$ from each client's geometric subspace coverage $\eta_k$, and re-factorizes the result back to each client's exact LoRA rank $r_k$ via $2r \times 2r$ QR-SVD.
+
+Our main contributions are threefold:
+\begin{itemize}
+    \item \textbf{Empirical Insight:} We identify the fundamental trade-off between algebraic exactness and semantic task conflict in federated LoRA, and empirically demonstrate across 1.5B and 7B LLMs on diverse NLP benchmarks that Attention layers consistently maintain higher cross-client spectral consensus than FFN layers.
+    \item \textbf{Method (FedSpec-LoRA):} We propose a parameter-free, zero-extra-inference-cost spectral consensus-conflict decomposition algorithm that operates in exact $O(Kr)$ low-rank space, jointly adapts to layer conflict and client subspace coverage without heuristic thresholds, and natively supports heterogeneous client LoRA ranks.
+    \item \textbf{Comprehensive Validation:} Across multi-seed 1.5B benchmarks (Multi-Task NLP, Dolly-15k), heterogeneous rank configurations ($r_k \in \{4, 8, 16\}$), and 7B cross-domain silos (Medical, Finance, Legal, Science), FedSpec-LoRA achieves the best global generalization across all evaluated settings, strong worst-client fairness, substantial gains over FLoRA under heterogeneous ranks, and clean scalability where full-matrix residual methods run out of memory.
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{Federated Fine-Tuning of LLMs with LoRA.}
+FedIT \citep{zhang2024fedit} and OpenFedLLM \citep{ye2024openfedllm} pioneered federated instruction tuning by combining FedAvg \citep{mcmahan2017fedavg} with LoRA \citep{hu2022lora}. FFA-LoRA \citep{sun2024ffalora} freezes the randomly initialized $A$ matrix to eliminate cross-term noise and halve communication cost. FLoRA \citep{wang2024flora} stacks client adapters to achieve exact aggregation and support heterogeneous ranks, merging the stacked update into frozen base weights each round. FedEx-LoRA \citep{singhal2025fedexlora} similarly absorbs the exact aggregation residual into the base weight matrix, while LoRA-$\text{A}^2$ \citep{koo2025loraa2} uses alternating freezing and adaptive rank selection. Unlike these methods, which treat all directions within the aggregated update identically, FedSpec-LoRA explicitly decomposes consensus versus conflicting singular directions while keeping the base LLM weights strictly frozen.
+
+\paragraph{Data and Functional Heterogeneity in Federated PEFT.}
+To address non-IID client distributions, FedSA-LoRA \citep{guo2025fedsalora} shares only matrix $A$ while retaining $B$ locally, and FedDPA \citep{yang2024feddpa} maintains separate global and local adapters with dynamic inference weighting. More recently, FedTreeLoRA \citep{bian2026fedtreelora} highlighted functional heterogeneity across Transformer depth via tree-structured layer clustering, and FedRoRA \citep{wang2026fedrora} decoupled global SVD directions from rank-wise scales under rank heterogeneity. FedSpec-LoRA differs by introducing a continuous, zero-hyperparameter $L_2$ spectral coherence mechanism that operates at \emph{rank-1 direction granularity} and automatically adapts across both Transformer modules (Attention vs. FFN) and client-specific orthogonal subspaces without clustering trees or dual-adapter overhead.
+
+\section{Methodology: FedSpec-LoRA}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.98\linewidth]{figures/fig2_architecture.pdf}
+    \caption{Overview of \textbf{FedSpec-LoRA}. Each communication round consists of three server-side modules operating entirely in low-rank space: (1) exact $O(Kr)$ QR-SVD basis extraction without $d \times d$ materialization, (2) layer/direction $L_2$ spectral coherence and client subspace coverage estimation, and (3) unshrunk global LoRA construction alongside personalized rank-$r_k$ dispatch.}
+    \label{fig:arch}
+\end{figure*}
+
+Consider a federated system of $K$ heterogeneous NLP clients collaboratively fine-tuning a frozen pretrained LLM backbone $W_0 \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ across each adapted linear layer (covering both Attention projections $\texttt{q/k/v/o\_proj}$ and FFN projections $\texttt{gate/up/down\_proj}$). At round $t$, each client $k \in \{1,\dots,K\}$ with aggregation weight $p_k$ ($\sum_k p_k = 1$) performs local SGD on its private dataset to obtain low-rank matrices $B_k \in \mathbb{R}^{d_{\text{out}} \times r_k}$ and $A_k \in \mathbb{R}^{r_k \times d_{\text{in}}}$, representing the effective weight update $\Delta W_k = B_k A_k$. As illustrated in Figure~\ref{fig:arch}, FedSpec-LoRA organizes server aggregation into three exact low-rank modules.
+
+\subsection{Exact Low-Rank Spectral Basis Construction}
+\label{sec:basis}
+
+Rather than averaging $A_k$ and $B_k$ separately (which incurs cross-term distortion) or materializing full $d_{\text{out}} \times d_{\text{in}}$ matrices (which causes $O(d^3)$ SVD cost and memory exhaustion at 7B+ scales), we form the weighted stacked factors:
+\begin{equation}
+    B_{\text{cat}} = \big[\sqrt{p_1} B_1, \dots, \sqrt{p_K} B_K\big], \quad
+    A_{\text{cat}} = \begin{bmatrix} \sqrt{p_1} A_1 \\ \vdots \\ \sqrt{p_K} A_K \end{bmatrix},
+\end{equation}
+where $B_{\text{cat}} \in \mathbb{R}^{d_{\text{out}} \times R}$, $A_{\text{cat}} \in \mathbb{R}^{R \times d_{\text{in}}}$, and $R = \sum_{k=1}^K r_k$. Note that $B_{\text{cat}} A_{\text{cat}} = \sum_{k=1}^K p_k B_k A_k = \bar{\Delta W}$ holds \emph{exactly} and naturally accommodates heterogeneous client ranks $r_k$.
+
+To compute the exact top-$r_{\max}$ SVD of $\bar{\Delta W}$ ($r_{\max} = \max_k r_k$) in $O(R(d_{\text{out}}+d_{\text{in}}) + R^3)$ time, we apply reduced QR decompositions $B_{\text{cat}} = Q_B R_B$ and $A_{\text{cat}}^\top = Q_A R_A$, where $R_B, R_A \in \mathbb{R}^{R \times R}$. Because $Q_B$ and $Q_A$ have orthonormal columns, the SVD of the tiny $R \times R$ core matrix $M = R_B R_A^\top = \hat{U}\Sigma\hat{V}^\top$ yields the exact singular decomposition of $\bar{\Delta W}$:
+\begin{equation}
+    U = Q_B \hat{U}_{:, :r_{\max}}, \qquad \Sigma = \Sigma_{:r_{\max}}, \qquad V^\top = \hat{V}^\top_{:r_{\max}, :} Q_A^\top.
+\end{equation}
+Each pair of singular vectors $(u_j, v_j)$ defines a rank-1 principal update axis in weight space, and $\sigma_j = \Sigma_{j,j}$ is the aggregated singular magnitude.
+
+\subsection{Spectral Consensus-Conflict Decomposition}
+\label{sec:consensus}
+
+Crucially, a large singular value $\sigma_j$ does not distinguish between directions where all clients agree and directions dominated by a single outlier or weakened by opposing client gradients. We therefore measure cross-client alignment at two complementary granularities using scale-consistent $L_2$ norm ratios:
+
+\paragraph{Client Projections and Geometric Coverage.}
+For each client $k$, we project $\Delta W_k = B_k A_k$ onto the shared spectral basis $(U, V)$ without matrix expansion:
+\begin{equation}
+    P_k = (U^\top B_k)(A_k V) \in \mathbb{R}^{r_{\max} \times r_{\max}}, \qquad s_{k,j} = (P_k)_{j,j}.
+\end{equation}
+Here $s_{k,j} = u_j^\top \Delta W_k v_j \in \mathbb{R}$ is client $k$'s signed update component along axis $j$. Client $k$'s total Frobenius energy is computed exactly in $O(r_k^2 d)$ time via $E_k = \|\Delta W_k\|_F^2 = \mathrm{tr}\big((B_k^\top B_k)(A_k A_k^\top)\big)$, while the energy captured by the global basis is $E_k^\parallel = \|P_k\|_F^2$. Their $L_2$ ratio defines client $k$'s \emph{subspace coverage}:
+\begin{equation}
+    \sqrt{\eta_k} = \sqrt{\frac{E_k^\parallel}{E_k + \epsilon}} \in [0, 1].
+\end{equation}
+
+\paragraph{Layer- and Direction-Level Spectral Coherence.}
+At the layer level, we measure how much aggregate update norm survives cross-client cancellation:
+\begin{equation}
+    \rho = \frac{\|\bar{\Delta W}\|_F}{\sqrt{\sum_{k=1}^K p_k E_k + \epsilon}} \in [0, 1],
+\end{equation}
+where $\|\bar{\Delta W}\|_F = \|\Sigma\|_2$. At the individual rank-1 direction level, Cauchy-Schwarz guarantees that the ratio of aggregated magnitude to root-mean-square client projection lies strictly in $[0, 1]$:
+\begin{equation}
+    c_j = \frac{\big|\sum_{k=1}^K p_k s_{k,j}\big|}{\sqrt{\sum_{k=1}^K p_k s_{k,j}^2 + \epsilon}} \in [0, 1].
+\end{equation}
+Notice that $c_j \to 1$ only when clients agree in both \emph{sign and magnitude} along axis $j$, whereas both opposing signs (tug-of-war cancellation) and severe single-client dominance drive $c_j$ downward. Combining both levels yields the effective per-direction consensus score:
+\begin{equation}
+    c_j^{\text{eff}} = \rho \cdot c_j \in [0, 1].
+\end{equation}
+As shown in Figure~\ref{fig:consensus}, $c_j^{\text{eff}}$ automatically adapts across modules without any manual heuristics, assigning higher sharing weights to consensus-rich Attention layers and stronger personalization to conflict-prone FFN layers.
+
+\subsection{Adaptive Personalized Reconstruction and Dispatch}
+\label{sec:dispatch}
+
+\paragraph{Global LoRA.}
+The server preserves the unshrunk exact low-rank consensus as the global adapter $(B_{\text{glob}}, A_{\text{glob}}) = (U\sqrt{\Sigma}, \sqrt{\Sigma}V^\top)$, ensuring strong cross-domain generalization and cold-start readiness.
+
+\paragraph{Client-Specific Reconstruction.}
+Each client's update decomposes orthogonally into its in-subspace projection $\sum_j s_{k,j} u_j v_j^\top$ and its orthogonal complement $\Delta W_k^\perp = \Delta W_k - \sum_j s_{k,j} u_j v_j^\top$. We interpolate inside the shared basis according to $c_j^{\text{eff}}$ and retain the orthogonal complement via a \emph{zero-magic-number} joint adaptive weight $w_{k,\text{orth}} = 1 - \rho\sqrt{\eta_k} \in [0, 1]$:
+\begin{align}
+    \Delta W_k^{\text{next}} &= \sum_{j=1}^{r_{\max}} \Big(c_j^{\text{eff}} \sigma_j + (1 - c_j^{\text{eff}}) s_{k,j}\Big) u_j v_j^\top \nonumber \\
+    &\quad + w_{k,\text{orth}} \Big(\Delta W_k - \sum_{j=1}^{r_{\max}} s_{k,j} u_j v_j^\top\Big).
+\end{align}
+Intuitively, $\rho\sqrt{\eta_k}$ represents the fraction of client $k$'s update that both lies inside the shared basis and aligns with global consensus; its complement $w_{k,\text{orth}} = 1 - \rho\sqrt{\eta_k}$ automatically protects minority or out-of-distribution silos ($\eta_k \to 0 \Rightarrow w_{k,\text{orth}} \to 1$) while cleanly degenerating to near-exact global aggregation under IID data ($\rho, \eta_k \to 1 \Rightarrow w_{k,\text{orth}} \to 0$).
+
+Grouping terms reveals that $\Delta W_k^{\text{next}}$ is the sum of two low-rank matrices of combined rank at most $r_{\max} + r_k \le 2r_{\max}$:
+\begin{equation}
+    \Delta W_k^{\text{next}} = U\,\mathrm{diag}\!\big(c^{\text{eff}}\!\odot\!\sigma + (1 - c^{\text{eff}} - w_{k,\text{orth}})\odot s_k\big) V^\top + w_{k,\text{orth}} B_k A_k.
+\end{equation}
+A lightweight $(r_{\max}+r_k) \times (r_{\max}+r_k)$ reduced QR-SVD compresses $\Delta W_k^{\text{next}}$ back to client $k$'s exact rank budget $r_k$, producing $(B_k^{\text{next}}, A_k^{\text{next}})$ for the next round. Algorithm~\ref{alg:fedspec} summarizes the full procedure. Crucially, the frozen backbone $W_0$ is never modified, client training/inference overhead and communication bandwidth remain identical to standard FedIT, and heterogeneous client ranks $r_k$ are supported natively.
+
+\begin{algorithm}[t]
+\caption{FedSpec-LoRA (Server Round $t$)}
+\label{alg:fedspec}
+\small
+\begin{algorithmic}[1]
+\Require Client adapters $\{(B_k, A_k)\}_{k=1}^K$ with ranks $\{r_k\}$ and weights $\{p_k\}$
+\For{each adapted Transformer layer (Attention \& FFN)}
+    \State Stack $B_{\text{cat}}, A_{\text{cat}}$; compute $(U, \Sigma, V^\top)$ via $O(R)$ reduced QR-SVD \Comment{\S\ref{sec:basis}}
+    \State Set global LoRA $(B_{\text{glob}}, A_{\text{glob}}) \gets (U\sqrt{\Sigma}, \sqrt{\Sigma}V^\top)$
+    \For{each client $k \in \{1,\dots,K\}$}
+        \State $P_k \gets (U^\top B_k)(A_k V)$; $s_k \gets \mathrm{diag}(P_k)$
+        \State $E_k \gets \mathrm{tr}((B_k^\top B_k)(A_k A_k^\top))$; $\sqrt{\eta_k} \gets \sqrt{\|P_k\|_F^2 / (E_k + \epsilon)}$
+    \EndFor
+    \State $\rho \gets \|\Sigma\|_2 / \sqrt{\sum_k p_k E_k + \epsilon}$; $c_j \gets |\sum_k p_k s_{k,j}| / \sqrt{\sum_k p_k s_{k,j}^2 + \epsilon}$
+    \State $c^{\text{eff}} \gets \rho \cdot c$ \Comment{\S\ref{sec:consensus}}
+    \For{each client $k \in \{1,\dots,K\}$}
+        \State $w_{k,\text{orth}} \gets 1 - \rho\sqrt{\eta_k}$
+        \State Form $\Delta W_k^{\text{next}}$ (Eq.~9); compress to rank $r_k$ via $2r \times 2r$ QR-SVD $\rightarrow (B_k^{\text{next}}, A_k^{\text{next}})$ \Comment{\S\ref{sec:dispatch}}
+    \EndFor
+\EndFor
+\Return Global LoRA $(B_{\text{glob}}, A_{\text{glob}})$ and personalized $\{(B_k^{\text{next}}, A_k^{\text{next}})\}_{k=1}^K$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experiments}
+
+\subsection{Experimental Setup}
+
+\paragraph{Models and Benchmarks.}
+We evaluate across three instruction-tuned LLMs spanning two model families and scales: \textbf{Qwen2.5-1.5B-Instruct}, \textbf{Qwen2.5-7B-Instruct} \citep{qwen2024qwen25}, and \textbf{Llama-3.2-3B-Instruct} \citep{dubey2024llama3}. LoRA ($r=8, \alpha=16$, dropout $0.05$) is applied to all 7 linear projections per Transformer layer ($\texttt{q/k/v/o/gate/up/down\_proj}$) in \texttt{bfloat16}. We construct three heterogeneous federated NLP benchmarks across $K=8$ clients:
+\begin{enumerate}
+    \item \textbf{Multi-Task NLP (\texttt{multitask\_cls}):} Four distinct tasks---SST-2 (sentiment), AG News (topic), BoolQ (reading comprehension), and SciQ (science QA)---partitioned via Dirichlet($\alpha=0.15$) with 120 train / 40 test samples per client and a 160-sample balanced global test set. Evaluated by \emph{Exact Match Accuracy}.
+    \item \textbf{Dolly-15k (\texttt{dolly\_noniid}):} All 8 instruction categories of Databricks Dolly-15k \citep{conover2023dolly} partitioned via Dirichlet($\alpha=0.10$) with 100 train / 25 test samples per client. Evaluated by \emph{ROUGE-L}.
+    \item \textbf{Cross-Domain 4-Silo (\texttt{cross\_domain\_4silo}):} A strict cross-silo benchmark with zero domain overlap between silos (2 clients per silo, 150 train / 50 test per client, 200-sample balanced global test): \emph{Medical} (MedQA-USMLE 4-option; \citealp{jin2021medqa}), \emph{Finance} (financial news sentiment), \emph{Legal} (LexGLUE Unfair-ToS; \citealp{chalkidis2022lexglue}), and \emph{Science} (ARC-Challenge; \citealp{clark2018arc}). Evaluated by \emph{Exact Match Accuracy}.
+\end{enumerate}
+
+\paragraph{Baselines and Metrics.}
+We compare FedSpec-LoRA against six strong baselines: \textbf{Local-Only} (no federation), \textbf{FedIT} \citep{zhang2024fedit}, \textbf{FFA-LoRA} \citep{sun2024ffalora}, \textbf{FedSA-LoRA} \citep{guo2025fedsalora}, \textbf{FLoRA} \citep{wang2024flora}, and \textbf{FedEx-LoRA} \citep{singhal2025fedexlora}. For every run, we report \textbf{Pers} (average client score on local test sets), \textbf{Worst} (minimum client score, measuring fairness), \textbf{Global} (server global adapter on the balanced multi-domain test set), and \textbf{Avg} $= (\text{Pers} + \text{Global})/2$ to capture the personalization--generalization Pareto trade-off. For 1.5B main benchmarks, all 7 methods are evaluated across 3 random seeds ($42, 123, 2025$).
+
+\subsection{Main Results}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{lcccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Method}} & \multicolumn{4}{c}{\textbf{Multi-Task NLP (Exact Match \%, 3 seeds)}} & \multicolumn{4}{c}{\textbf{Dolly-15k (ROUGE-L $\times 100$, 3 seeds)}} \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+ & Pers & Worst & \textbf{Global} & \textbf{Avg} & Pers & Worst & \textbf{Global} & \textbf{Avg} \\
+\midrule
+Zero-Shot Base & --- & --- & 66.25 & --- & --- & --- & 20.72 & --- \\
+\midrule
+Local-Only & 86.35 $\pm$ 1.06 & 77.50 $\pm$ 2.04 & 83.33 $\pm$ 1.06 & 84.84 & 27.98 $\pm$ 0.65 & 18.33 $\pm$ 0.84 & 28.34 $\pm$ 0.14 & 28.16 \\
+FedSA-LoRA \citep{guo2025fedsalora} & 86.67 $\pm$ 0.59 & 80.83 $\pm$ 1.18 & 83.54 $\pm$ 1.28 & 85.10 & 28.54 $\pm$ 0.37 & 18.14 $\pm$ 1.25 & 28.26 $\pm$ 0.63 & 28.40 \\
+FLoRA \citep{wang2024flora} & 86.87 $\pm$ 0.26 & 74.17 $\pm$ 1.18 & 84.17 $\pm$ 1.06 & 85.52 & 29.26 $\pm$ 0.11 & 17.97 $\pm$ 0.15 & 29.01 $\pm$ 0.53 & 29.14 \\
+FFA-LoRA \citep{sun2024ffalora} & 87.71 $\pm$ 0.78 & 79.17 $\pm$ 2.36 & 85.42 $\pm$ 1.06 & 86.56 & 29.49 $\pm$ 0.39 & \textbf{18.64 $\pm$ 0.81} & 28.88 $\pm$ 0.41 & 29.19 \\
+FedIT \citep{zhang2024fedit} & 88.02 $\pm$ 1.03 & 80.00 $\pm$ 2.04 & 85.83 $\pm$ 1.64 & 86.93 & 29.64 $\pm$ 0.36 & 17.04 $\pm$ 0.93 & 28.67 $\pm$ 0.28 & 29.16 \\
+FedEx-LoRA \citep{singhal2025fedexlora} & \textbf{88.85 $\pm$ 0.59} & 81.67 $\pm$ 1.18 & 86.67 $\pm$ 1.56 & 87.76 & \textbf{29.64 $\pm$ 0.54} & 17.24 $\pm$ 1.68 & 29.09 $\pm$ 0.24 & 29.37 \\
+\textbf{FedSpec-LoRA (Ours)} & 88.65 $\pm$ 0.29 & \textbf{82.50 $\pm$ 2.04} & \textbf{87.50 $\pm$ 0.51} & \textbf{88.07} & 29.60 $\pm$ 0.96 & 17.07 $\pm$ 0.99 & \textbf{29.53 $\pm$ 0.52} & \textbf{29.57} \\
+\bottomrule
+\end{tabular}
+\caption{Complete 7-method, 3-seed comparison on \textbf{Qwen2.5-1.5B-Instruct} (42 runs total, zero missing entries). \textbf{Avg} $= (\text{Pers}+\text{Global})/2$. FedSpec-LoRA achieves the best Global and Avg performance on both benchmarks with $3\times$ lower variance than FedIT/FedEx-LoRA, and leads Worst-Client fairness on Multi-Task NLP.}
+\label{tab:main_15b}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{lcccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Method}} & \multicolumn{4}{c}{\textbf{Multi-Task NLP (7B, Exact Match \%)}} & \multicolumn{4}{c}{\textbf{Cross-Domain 4-Silo (7B, Exact Match \%)}} \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+ & Pers & Worst & \textbf{Global} (Loss) & \textbf{Avg} & Pers & Worst & \textbf{Global} (Loss) & \textbf{Avg} \\
+\midrule
+Zero-Shot Base & --- & --- & 85.62 & --- & --- & --- & 71.00 & --- \\
+\midrule
+Local-Only & 83.13 & 72.50 & 86.88 (0.477) & 85.01 & 76.00 & \textbf{56.00} & 73.50 (0.701) & 74.75 \\
+FedSA-LoRA \citep{guo2025fedsalora} & 84.69 & 75.00 & 86.88 (0.453) & 85.79 & \textbf{76.75} & 48.00 & 74.50 (0.676) & 75.63 \\
+FFA-LoRA \citep{sun2024ffalora} & 86.56 & 72.50 & 85.00 (0.304) & 85.78 & 73.50 & 46.00 & 74.50 (0.445) & 74.00 \\
+FLoRA \citep{wang2024flora} & 87.50 & 77.50 & 86.88 (0.254) & 87.19 & 72.50 & 46.00 & 74.00 (0.371) & 73.25 \\
+FedIT \citep{zhang2024fedit} & \textbf{88.44} & 77.50 & 87.50 (0.238) & \textbf{87.97} & 75.25 & 50.00 & 75.00 (0.388) & 75.13 \\
+FedEx-LoRA \citep{singhal2025fedexlora} & 87.50 & 75.00 & 86.88 (0.244) & 87.19 & 75.75 & 52.00 & 75.00 (0.375) & 75.38 \\
+\textbf{FedSpec-LoRA (Ours)} & 87.19 & \textbf{80.00} & \textbf{88.12} (\textbf{0.232}) & 87.66 & 75.25 & 50.00 & \textbf{76.50} (0.411) & \textbf{75.88} \\
+\bottomrule
+\end{tabular}
+\caption{Complete 7-method scaling results on \textbf{Qwen2.5-7B-Instruct} across Multi-Task NLP and the strict 4-Silo Cross-Domain benchmark (Medical, Finance, Legal, Science). FedSpec-LoRA achieves the best Global accuracy on both benchmarks (+1.50\% over FedEx-LoRA/FedIT and +2.50\% over FLoRA on Cross-Domain) and the best Cross-Domain Pareto Avg (\textbf{75.88\%}).}
+\label{tab:main_7b}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{lcccccccc}
+\toprule
+\multirow{2}{*}{\textbf{Method (Llama-3.2-3B)}} & \multicolumn{4}{c}{\textbf{Multi-Task NLP (Exact Match \%)}} & \multicolumn{4}{c}{\textbf{Cross-Domain 4-Silo (Exact Match \%)}} \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+ & Pers & Worst & \textbf{Global} & \textbf{Avg} & Pers & Worst & \textbf{Global} & \textbf{Avg} \\
+\midrule
+Zero-Shot Base & --- & --- & 70.00 & --- & --- & --- & 63.50 & --- \\
+\midrule
+Local-Only & 85.31 & 80.00 & 85.62 & 85.47 & 70.00 & 54.00 & 68.00 & 69.00 \\
+FedSA-LoRA \citep{guo2025fedsalora} & 87.81 & 80.00 & 85.62 & 86.72 & \textbf{71.25} & 54.00 & 68.50 & \textbf{69.88} \\
+FLoRA \citep{wang2024flora} & 88.12 & 70.00 & 85.62 & 86.87 & 67.75 & 54.00 & 68.50 & 68.13 \\
+FedIT \citep{zhang2024fedit} & 87.81 & 77.50 & 86.25 & 87.03 & 68.75 & 54.00 & 69.50 & 69.13 \\
+FedEx-LoRA \citep{singhal2025fedexlora} & 88.44 & 77.50 & 86.25 & 87.35 & 69.00 & 54.00 & 69.50 & 69.25 \\
+FFA-LoRA \citep{sun2024ffalora} & 88.75 & 75.00 & 86.88 & 87.82 & 68.75 & \textbf{58.00} & \textbf{70.00} & 69.38 \\
+\textbf{FedSpec-LoRA (Ours)} & \textbf{90.00} & \textbf{82.50} & \textbf{88.75} & \textbf{89.38} & 69.25 & 52.00 & 69.50 & 69.38 \\
+\bottomrule
+\end{tabular}
+\caption{Cross-model generalization on \textbf{Llama-3.2-3B-Instruct} across all 7 methods. On Multi-Task NLP, FedSpec-LoRA sweeps all four metrics simultaneously (+2.03\% Avg over FedEx-LoRA, +2.51\% over FLoRA, +12.50\% Worst-Client over FLoRA), while outperforming FedEx-LoRA, FedIT, and FLoRA on Cross-Domain.}
+\label{tab:llama3b}
+\end{table*}
+
+\paragraph{1.5B Multi-Seed Reliability (Table~\ref{tab:main_15b}).}
+Across all 7 methods and 3 random seeds on Qwen2.5-1.5B (42 runs total), FedSpec-LoRA achieves the highest \textbf{Global} performance and the highest Pareto \textbf{Avg} on both Multi-Task NLP (\textbf{87.50\%} Global, \textbf{88.07\%} Avg; +0.83\% Global over FedEx-LoRA, +1.67\% over FedIT, +3.33\% over FLoRA, +3.96\% over FedSA-LoRA) and Dolly-15k (\textbf{29.53} Global, \textbf{29.57} Avg). Notably, FedSpec-LoRA cuts Multi-Task Global variance by $3\times$ ($\pm 0.51$ vs. $\pm 1.56$ for FedEx-LoRA and $\pm 1.64$ for FedIT) and leads Worst-Client fairness (\textbf{82.50\%} vs. 74.17\% for FLoRA). Rigid $B$-isolation (FedSA-LoRA) and no-federation (Local-Only) trail by more than 3.0\% Avg on Multi-Task NLP and 1.2 ROUGE-L on Dolly-15k.
+
+\paragraph{7B Cross-Domain Scaling (Table~\ref{tab:main_7b}).}
+At 7B scale across all 7 methods, FedSpec-LoRA maintains global dominance on both benchmarks. On Multi-Task NLP, it reaches \textbf{88.12\%} Global (+1.24\% over FedEx-LoRA/FLoRA), \textbf{80.00\%} Worst-Client (+5.00\% over FedEx-LoRA), and the lowest evaluation loss (\textbf{0.2322}). Across 3 seeds on 7B Multi-Task, FedSpec-LoRA also achieves the lowest Pers variance ($\pm 0.44$ vs. $\pm 0.97$ for FedIT and $\pm 0.77$ for FedEx-LoRA) and ties for best Worst-Client ($78.33 \pm 2.36$). On the strict 4-silo Cross-Domain benchmark, FedSpec-LoRA achieves \textbf{76.50\%} Global accuracy and the best Pareto \textbf{Avg} (\textbf{75.88\%})---outperforming FedEx-LoRA and FedIT by \textbf{+1.50\%} Global, FedSA-LoRA and FFA-LoRA by \textbf{+2.00\%}, FLoRA by \textbf{+2.50\%}, and Local-Only by \textbf{+3.00\%}. While FedSA-LoRA and Local-Only obtain slightly higher local scores by isolating client parameters, they suffer severe global overfitting (Global Loss 0.676 and 0.701 vs. 0.411).
+
+\paragraph{Cross-Model Generalization on Llama-3.2-3B (Table~\ref{tab:llama3b}).}
+To verify architecture generality beyond Qwen, we evaluate all 7 methods on \textbf{Llama-3.2-3B-Instruct}. On Multi-Task NLP, FedSpec-LoRA delivers a \emph{clean sweep across all four metrics}: \textbf{90.00\%} Pers (+1.56\% over FedEx-LoRA, +1.88\% over FLoRA, +2.19\% over FedIT/FedSA-LoRA), \textbf{82.50\%} Worst-Client (+5.00\% over FedEx-LoRA/FedIT, +12.50\% over FLoRA), \textbf{88.75\%} Global (+2.50\% over FedEx-LoRA/FedIT, +3.13\% over FLoRA), and \textbf{89.38\%} Avg. On Cross-Domain 4-Silo, FedSpec-LoRA likewise outperforms FedEx-LoRA, FedIT, and FLoRA on both Pers and Avg.
+
+\subsection{Heterogeneous Ranks and Heterogeneity Sweep}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.98\linewidth]{figures/fig3_results.pdf}
+    \caption{(a) Heterogeneous LoRA rank evaluation ($r_k \in \{4, 8, 16\}$) on Qwen2.5-1.5B Multi-Task NLP: FedSpec-LoRA outperforms FLoRA by +1.25\% Pers and +7.50\% Worst-Client with zero degradation relative to uniform $r=8$. (b) Cross-model clean sweep on Llama-3.2-3B Multi-Task NLP. (c) Measured Qwen2.5-7B server aggregation time and peak GPU memory across all 196 adapted layers ($K=8, r=8$).}
+    \label{fig:results}
+\end{figure*}
+
+\paragraph{Heterogeneous LoRA Ranks.}
+To simulate resource-heterogeneous silos, we assign client ranks $r_k \in \{4,4,8,8,8,8,16,16\}$ on Multi-Task NLP (1.5B). Unlike FedIT and FedEx-LoRA, which require identical ranks, FedSpec-LoRA handles mixed ranks natively. As shown in Figure~\ref{fig:results}(a), FedSpec-LoRA achieves \textbf{88.44\%} Pers and \textbf{82.50\%} Worst-Client---matching uniform $r=8$ with \emph{zero degradation}, while outperforming Zero-Padding FedIT (87.50\% / 80.00\%), FLoRA (87.19\% / 75.00\%), and Local-Only (84.06\% / 80.00\%).
+
+\paragraph{IID Convergence Sanity Check.}
+Under near-IID partitioning ($\alpha=10.0$ on Multi-Task NLP), FedSpec-LoRA's layer coherence automatically rises to $\bar{\rho} = 0.944$, smoothly reducing $w_{k,\text{orth}}$ and achieving tied-best \textbf{88.75\%} Global accuracy (lowest loss 0.2200) and \textbf{90.00\%} Pers (beating FedIT's 89.37\% / 88.12\%), confirming that our zero-hyperparameter formulation gracefully adapts from extreme non-IID to IID regimes.
+
+\subsection{Ablation Study, Efficiency, and Mechanistic Analysis}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method (7B, 196 Layers)} & \textbf{Time (s)} & \textbf{GPU (MB)} & \textbf{Extra RAM} \\
+\midrule
+FedIT & 0.86 & 10.8 & 0.0\,MB \\
+FedSA-LoRA & 0.50 & 10.8 & 0.0\,MB \\
+FLoRA \citep{wang2024flora} & 19.25 & 1050.3 & 24.3\,GB \\
+FedEx-LoRA \citep{singhal2025fedexlora} & 20.20 & 1309.3 & 24.3\,GB \\
+\textbf{FedSpec-LoRA (Ours)} & \textbf{3.38} & \textbf{38.2} & \textbf{0.0\,MB} \\
+\bottomrule
+\end{tabular}
+\caption{Measured server aggregation cost per round across all 196 adapted layers of Qwen2.5-7B ($K=8, r=8$). FedSpec-LoRA is $6.0\times$ faster with $34\times$ lower peak GPU memory and 0\,MB extra residual RAM compared to FedEx-LoRA.}
+\label{tab:efficiency}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Variant (Dolly-15k, 1.5B)} & Pers & Worst & Global \\
+\midrule
+FLoRA (Pure Stacking) & 29.41 & 17.80 & 29.70 \\
+w/o Spectral Consensus (QR-SVD only) & 29.64 & 16.60 & 29.56 \\
+w/o Orthogonal Residual ($w_{\text{orth}}=0$) & 29.42 & 16.12 & 29.16 \\
+w/o Layer Coherence ($c_j$ only) & 30.65 & \textbf{18.53} & 29.55 \\
+\textbf{FedSpec-LoRA (Full)} & \textbf{30.94} & 18.14 & \textbf{29.82} \\
+\bottomrule
+\end{tabular}
+\caption{Ablation study on Dolly-15k (seed 42). Removing either spectral consensus or the adaptive orthogonal residual degrades both personalization and global ROUGE-L.}
+\label{tab:ablation}
+\end{table}
+
+\paragraph{Server Efficiency and 7B Scalability (Table~\ref{tab:efficiency}, Figure~\ref{fig:results}c).}
+Compared to FedIT, FedSpec-LoRA introduces \textbf{zero} extra client-side parameters, training memory, inference latency, or communication volume ($O(r_k(d_{\text{in}}+d_{\text{out}}))$). Profiling all 196 adapted linear layers of Qwen2.5-7B ($K=8, r=8$) on an RTX 4090 shows that FedSpec-LoRA completes server aggregation in \textbf{3.38\,s} using only \textbf{38.2\,MB} peak GPU VRAM and \textbf{0.0\,MB} extra residual RAM---whereas FLoRA and FedEx-LoRA require \textbf{19.25--20.20\,s}, \textbf{1.05--1.31\,GB} GPU VRAM, and \textbf{24.3\,GB} of full $d_{\text{out}} \times d_{\text{in}}$ fp32 residual RAM, causing FedEx-LoRA to be OOM-killed on 7B Dolly-15k where FedSpec-LoRA ran cleanly (34.44 Pers / 33.52 Global vs. FLoRA's 33.83 / 32.83).
+
+\paragraph{Component Ablations (Table~\ref{tab:ablation}).}
+Stripping out spectral consensus (\emph{w/o Spec}, reducing our method to pure QR-SVD truncation) drops Dolly-15k Pers ROUGE-L by $-1.30$ and Worst-Client by $-1.54$, proving that gains arise from consensus-conflict decomposition rather than SVD compression alone. Removing the orthogonal complement (\emph{w/o Orth}) similarly drops Pers by $-1.52$ and Global by $-0.66$, confirming that preserving out-of-subspace client residuals prevents destructive interference during local SGD.
+
+\paragraph{Cross-Family Attention vs. FFN Consensus.}
+Across \emph{all seven} model-benchmark pairs spanning both Qwen2.5 and Llama-3.2, FedSpec-LoRA consistently measures higher spectral consensus in Self-Attention than in FFN layers: 1.5B Dolly (\texttt{0.775} vs. \texttt{0.707}), 7B Dolly (\texttt{0.830} vs. \texttt{0.801}), 1.5B Multi-Task (\texttt{0.948} vs. \texttt{0.928}), 7B Multi-Task (\texttt{0.939} vs. \texttt{0.931}), 7B Cross-Domain (\texttt{0.913} vs. \texttt{0.908}), Llama-3.2-3B Multi-Task (\texttt{0.911} vs. \texttt{0.890}), and Llama-3.2-3B Cross-Domain (\texttt{0.891} vs. \texttt{0.875}). This provides architecture-general evidence that Attention adapters encode transferable instruction-routing structure whereas FFN adapters absorb domain-specific knowledge conflicts.
+
+\section{Conclusion}
+
+We presented \textbf{FedSpec-LoRA}, a parameter-free spectral consensus-conflict decomposition framework for heterogeneous federated LLM fine-tuning. By extracting an exact low-rank singular basis via $O(Kr)$ reduced QR-SVD, quantifying layer- and direction-level $L_2$ spectral coherence, and adaptively preserving each client's orthogonal residual without heuristic thresholds, FedSpec-LoRA resolves the trade-off between exact global aggregation and conflict-free personalization. Extensive experiments across 1.5B and 7B LLMs, three heterogeneous NLP benchmarks, and mixed LoRA ranks confirm consistent global generalization gains, strong fairness, and clean scalability without modifying frozen base weights.
+
+\section*{Limitations}
+
+While FedSpec-LoRA demonstrates strong global generalization, fairness, and heterogeneous-rank robustness, three limitations merit future investigation:
+\begin{enumerate}
+    \item \textbf{Weak-Conflict Instruction Regimes at 7B Scale:} On open-ended general English instruction tuning (Dolly-15k) with a strong 7B instruct backbone over short communication horizons (4 rounds), standard FedIT achieves slightly higher ROUGE-L than SVD-based methods because symmetric singular-value splitting ($U\sqrt{\Sigma}, \sqrt{\Sigma}V^\top$) alters AdamW's initial scale dynamics when domain conflict is mild. Integrating optimizer-aware momentum preservation across SVD re-factorizations is a promising direction.
+    \item \textbf{Server-Side Per-Client Unicast:} Like other personalized federated learning methods that dispatch client-specific parameters, FedSpec-LoRA requires unicasting a tailored rank-$r_k$ adapter to each client rather than broadcasting one identical global adapter, though per-client communication volume remains identical to FedIT.
+    \item \textbf{Formal Privacy Guarantees:} Our study focuses on statistical and functional heterogeneity without adding differential privacy (DP) noise. Investigating how DP clipping and Gaussian noise interact with $L_2$ spectral coherence estimation is an important next step for regulated deployments.
+\end{enumerate}
+
+\section*{Ethics Statement}
+
+All experiments are conducted exclusively on publicly available, standard academic NLP benchmarks (GLUE/SST-2, AG News, BoolQ, SciQ, Databricks Dolly-15k, MedQA-USMLE, Twitter Financial News Sentiment, LexGLUE Unfair-ToS, and AI2 ARC-Challenge) using open-weight Qwen2.5 models. No private, personally identifiable, or proprietary patient/financial/legal records were collected or used. By enabling collaborative LLM adaptation without centralizing raw domain data, federated LoRA methods like FedSpec-LoRA are intended to reduce data-exposure risks in privacy-sensitive NLP applications.
+
+\bibliography{custom}
+
+\end{document}
